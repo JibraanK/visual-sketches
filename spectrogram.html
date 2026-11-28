@@ -8,12 +8,18 @@
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
   canvas { position: absolute; inset: 0; margin: auto; display: block; }
   #start { position: fixed; inset: 0; display: grid; place-items: center; color: #999;
-           font: 12px ui-monospace, Menlo, monospace; letter-spacing: .12em; cursor: pointer; }
+           font: 12px ui-monospace, Menlo, monospace; letter-spacing: .12em; cursor: pointer; text-align: center; }
+  #start button { font: inherit; letter-spacing: inherit; color: #ccc; background: none; border: 1px solid #444; padding: 8px 14px; margin: 4px; cursor: pointer; }
+  #start button:hover, #start button:focus-visible { color: #fff; border-color: #999; }
+  #start p { color: #666; margin-top: 14px; }
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="start">CLICK TO START SYNTH · OR DROP AN AUDIO FILE</div>
+<div id="start"><div>
+  <button data-src="synth">1 · SYNTH</button><button data-src="system">2 · COMPUTER AUDIO</button><button data-src="mic">3 · MICROPHONE</button>
+  <p>OR DROP AN AUDIO FILE · PRESS 1 2 3 TO SWITCH ANY TIME</p>
+</div></div>
 <script>
 const WORDMARK = 'Spectra©';           // the big embossed name, bottom left
 const HALATION = 1;                    // white film glow around highlights; 0 = off
@@ -28,7 +34,7 @@ const cv = document.getElementById('c'), ctx = cv.getContext('2d');
 function fit() {
   const s = Math.min(innerWidth / W, innerHeight / H), dpr = devicePixelRatio || 1;
   cv.style.width = W * s + 'px'; cv.style.height = H * s + 'px';
-  cv.width = W * s * dpr | 0; cv.height = H * s * dpr | 0;
+  cv.width = Math.max(8, W * s * dpr | 0); cv.height = Math.max(8, H * s * dpr | 0);  // a 0px canvas makes drawImage throw
 }
 addEventListener('resize', fit); fit();
 
@@ -40,8 +46,7 @@ function initAudio() {
   analyser = ac.createAnalyser();
   analyser.fftSize = 4096; analyser.smoothingTimeConstant = 0.5;
   analyser.minDecibels = -100; analyser.maxDecibels = -100 + RANGE;
-  analyser.connect(ac.destination);
-  master = ac.createGain(); master.gain.value = 0.5; master.connect(analyser);
+  master = ac.createGain(); master.gain.value = 0.5; master.connect(analyser); master.connect(ac.destination);
   freq = new Uint8Array(analyser.frequencyBinCount);
   wave = new Float32Array(analyser.fftSize);
   noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
@@ -85,7 +90,7 @@ setInterval(() => {
 
 let bed;
 function startSynth() {
-  initAudio(); ac.resume(); synthOn = true; nextT = ac.currentTime + 0.05; hideStart();
+  initAudio(); ac.resume(); stopSources(); srcLabel = 'SYNTH · 118 BPM'; startT = ac.currentTime; synthOn = true; nextT = ac.currentTime + 0.05; hideStart();
   // quiet continuous noise bed so the spectrum never goes sparse between notes
   bed = ac.createBufferSource(); bed.buffer = noiseBuf; bed.loop = true;
   const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 2500; lp.Q.value = 0.3;
@@ -95,8 +100,7 @@ function startSynth() {
 async function playFile(file) {
   initAudio(); await ac.resume().catch(() => {}); synthOn = false;
   const buf = await ac.decodeAudioData(await file.arrayBuffer());
-  if (fileSrc) fileSrc.stop();
-  if (bed) { bed.stop(); bed = null; }
+  stopSources();
   fileSrc = ac.createBufferSource(); fileSrc.buffer = buf; fileSrc.loop = true; fileSrc.connect(master); fileSrc.start();
   startT = ac.currentTime; srcLabel = file.name.replace(/\.[^.]+$/, '').toUpperCase().slice(0, 18);
   // A drop may not count as a user gesture, so audio can stay suspended: ask for one click.
@@ -105,9 +109,42 @@ async function playFile(file) {
     startEl.onclick = () => { ac.resume(); hideStart(); };
   } else hideStart();
 }
-const startEl = document.getElementById('start');
+// Live input (microphone or shared tab/screen audio) feeds the analyser only, never the speakers,
+// so the mic can't feed back and computer audio isn't played twice.
+let live, liveNode;
+function stopSources() {
+  synthOn = false;
+  if (bed) { bed.stop(); bed = null; }
+  if (fileSrc) { fileSrc.stop(); fileSrc = null; }
+  if (live) { live.getTracks().forEach(t => t.stop()); liveNode.disconnect(); live = null; }
+}
+async function startLive(kind) {
+  initAudio(); ac.resume();
+  const raw = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };  // keep the spectrum unprocessed
+  // Browsers only hand out computer audio through screen sharing, so this asks for a tab or screen with "Share audio" on.
+  const stream = kind === 'mic'
+    ? await navigator.mediaDevices.getUserMedia({ audio: raw })
+    : await navigator.mediaDevices.getDisplayMedia({ video: true, audio: raw, systemAudio: 'include' });
+  const track = stream.getAudioTracks()[0];
+  if (!track) {
+    stream.getTracks().forEach(t => t.stop());
+    throw new Error('No audio was shared. Share a tab or your entire screen and turn on "Share audio".');
+  }
+  stopSources(); live = stream;
+  liveNode = ac.createMediaStreamSource(stream); liveNode.connect(analyser);
+  track.onended = () => { if (live === stream) { stopSources(); showMenu(); } };  // user pressed "Stop sharing"
+  startT = ac.currentTime; srcLabel = kind === 'mic' ? 'MICROPHONE' : 'COMPUTER AUDIO'; hideStart();
+}
+async function pick(kind) {
+  try { kind === 'synth' ? startSynth() : await startLive(kind); }
+  catch (err) { if (err.name !== 'NotAllowedError') alert(err.message); }  // NotAllowedError = user cancelled or denied
+}
+
+const startEl = document.getElementById('start'), menuHTML = startEl.innerHTML;
 function hideStart() { startEl.style.display = 'none'; }
-startEl.onclick = startSynth;
+function showMenu() { startEl.innerHTML = menuHTML; startEl.onclick = null; startEl.style.display = 'grid'; }
+startEl.addEventListener('click', e => { if (e.target.dataset.src) pick(e.target.dataset.src); });
+addEventListener('keydown', e => { const k = { 1: 'synth', 2: 'system', 3: 'mic' }[e.key]; if (k) pick(k); });
 addEventListener('dragover', e => e.preventDefault());
 addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) playFile(f).catch(err => alert('Could not decode that file: ' + err.message)); });
 
@@ -257,7 +294,7 @@ function draw() {
 
   // bloom: shrink the frame and add it back blurred by the upscale
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  bloom.width = cv.width / 8 | 0; bloom.height = cv.height / 8 | 0;
+  bloom.width = Math.max(1, cv.width / 8 | 0); bloom.height = Math.max(1, cv.height / 8 | 0);  // 0 would throw and stop the loop
   bx.drawImage(cv, 0, 0, bloom.width, bloom.height);
   ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = 0.2;
   ctx.drawImage(bloom, 0, 0, cv.width, cv.height);
