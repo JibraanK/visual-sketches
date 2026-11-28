@@ -1,0 +1,306 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spectrum Monitor</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { position: absolute; inset: 0; margin: auto; display: block; }
+  #start { position: fixed; inset: 0; display: grid; place-items: center; color: #999;
+           font: 12px ui-monospace, Menlo, monospace; letter-spacing: .12em; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="start">CLICK TO START SYNTH · OR DROP AN AUDIO FILE</div>
+<script>
+const WORDMARK = 'Spectra©';           // the big embossed name, bottom left
+const HALATION = 1;                    // white film glow around highlights; 0 = off
+const W = 1080, H = 1350;              // drawn in a 4:5 frame, scaled to fit the window
+const TOP = H * 0.25, FLOOR = H * 0.7; // y of "0 dB" and of silence
+const COLS = 360, BLOCK = 4;          // spectrum columns; columns per falling peak block
+const L = 12, R = W - 12, CW = (R - L) / COLS;
+const RANGE = 70;                      // dB shown between FLOOR and the 0 dB line
+const MONO ='ui-monospace, "SF Mono", Menlo, monospace';
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+function fit() {
+  const s = Math.min(innerWidth / W, innerHeight / H), dpr = devicePixelRatio || 1;
+  cv.style.width = W * s + 'px'; cv.style.height = H * s + 'px';
+  cv.width = W * s * dpr | 0; cv.height = H * s * dpr | 0;
+}
+addEventListener('resize', fit); fit();
+
+// ---------- audio ----------
+let ac, analyser, master, freq, wave, srcLabel = 'SYNTH · 118 BPM', startT = 0, synthOn = false, fileSrc;
+function initAudio() {
+  if (ac) return;
+  ac = new AudioContext();
+  analyser = ac.createAnalyser();
+  analyser.fftSize = 4096; analyser.smoothingTimeConstant = 0.5;
+  analyser.minDecibels = -100; analyser.maxDecibels = -100 + RANGE;
+  analyser.connect(ac.destination);
+  master = ac.createGain(); master.gain.value = 0.5; master.connect(analyser);
+  freq = new Uint8Array(analyser.frequencyBinCount);
+  wave = new Float32Array(analyser.fftSize);
+  noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+  noiseBuf.getChannelData(0).forEach((_, i, a) => a[i] = Math.random() * 2 - 1);
+  startT = ac.currentTime;
+}
+
+// Tiny 118 BPM synth: kick, hats, bass, pad chords and a lead arp, scheduled ahead on the audio clock.
+const BPM = 118, STEP = 60 / BPM / 4, mtof = m => 440 * 2 ** ((m - 69) / 12);
+const CHORDS = [[57, 60, 64, 67], [53, 57, 60, 64], [48, 52, 55, 59], [55, 59, 62, 65]]; // Am7 Fmaj7 Cmaj7 G7
+let noiseBuf, nextT = 0, stepN = 0;
+function env(t, peak, a, d) { const g = ac.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + a); g.gain.exponentialRampToValueAtTime(0.0001, t + a + d); g.connect(master); return g; }
+function osc(type, f, t, dur, dest, detune = 0) { const o = ac.createOscillator(); o.type = type; o.frequency.value = f; o.detune.value = detune; o.connect(dest); o.start(t); o.stop(t + dur); return o; }
+function kick(t) { const o = osc('sine', 150, t, 0.45, env(t, 1, 0.002, 0.4)); o.frequency.setValueAtTime(150, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.12); }
+function hat(t, open) {
+  const s = ac.createBufferSource(), f = ac.createBiquadFilter(), d = open ? 0.25 : 0.05;
+  s.buffer = noiseBuf; f.type = 'highpass'; f.frequency.value = 7000;
+  s.connect(f).connect(env(t, 0.3, 0.001, d)); s.start(t, Math.random()); s.stop(t + d + 0.01);
+}
+function filtered(f0, t, a, d, peak) { const f = ac.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = f0; f.connect(env(t, peak, a, d)); return f; }
+function bass(t, m) { osc('sawtooth', mtof(m), t, 0.3, filtered(600, t, 0.005, 0.25, 0.5)); }
+function pad(t, notes, dur) {
+  // held for the whole bar (an exponential fade would leave the centre empty half the time)
+  const g = ac.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.13, t + 0.08);
+  g.gain.setValueAtTime(0.13, t + dur - 0.1); g.gain.linearRampToValueAtTime(0.0001, t + dur + 0.05); g.connect(master);
+  const f = ac.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 2200; f.connect(g);
+  notes.forEach(m => { osc('sawtooth', mtof(m), t, dur + 0.1, f, -8); osc('sawtooth', mtof(m), t, dur + 0.1, f, 8); }); }
+function lead(t, m) { osc('square', mtof(m), t, 0.2, filtered(5000, t, 0.003, 0.16, 0.06)); }
+setInterval(() => {
+  if (!synthOn) return;
+  while (nextT < ac.currentTime + 0.12) {
+    const s = stepN % 16, bar = (stepN >> 4) % 4, ch = CHORDS[bar];
+    if (s % 4 === 0) kick(nextT);
+    if (s % 2 === 1) hat(nextT, s === 14);
+    if ([0, 3, 6, 10, 12].includes(s)) bass(nextT, ch[0] - 12);
+    if (s === 0) pad(nextT, ch, STEP * 16);
+    if (s % 2 === 0) lead(nextT, ch[(s / 2 + bar) % 4] + 12 + (s > 7 ? 12 : 0));
+    nextT += STEP; stepN++;
+  }
+}, 25);
+
+let bed;
+function startSynth() {
+  initAudio(); ac.resume(); synthOn = true; nextT = ac.currentTime + 0.05; hideStart();
+  // quiet continuous noise bed so the spectrum never goes sparse between notes
+  bed = ac.createBufferSource(); bed.buffer = noiseBuf; bed.loop = true;
+  const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 2500; lp.Q.value = 0.3;
+  const g = ac.createGain(); g.gain.value = 0.03;
+  bed.connect(lp).connect(g).connect(master); bed.start();
+}
+async function playFile(file) {
+  initAudio(); await ac.resume().catch(() => {}); synthOn = false;
+  const buf = await ac.decodeAudioData(await file.arrayBuffer());
+  if (fileSrc) fileSrc.stop();
+  if (bed) { bed.stop(); bed = null; }
+  fileSrc = ac.createBufferSource(); fileSrc.buffer = buf; fileSrc.loop = true; fileSrc.connect(master); fileSrc.start();
+  startT = ac.currentTime; srcLabel = file.name.replace(/\.[^.]+$/, '').toUpperCase().slice(0, 18);
+  // A drop may not count as a user gesture, so audio can stay suspended: ask for one click.
+  if (ac.state !== 'running') {
+    startEl.textContent = 'CLICK TO PLAY ' + srcLabel; startEl.style.display = 'grid';
+    startEl.onclick = () => { ac.resume(); hideStart(); };
+  } else hideStart();
+}
+const startEl = document.getElementById('start');
+function hideStart() { startEl.style.display = 'none'; }
+startEl.onclick = startSynth;
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) playFile(f).catch(err => alert('Could not decode that file: ' + err.message)); });
+
+// ---------- visual state ----------
+const vals = new Float32Array(COLS), maxHold = new Float32Array(COLS), avg = new Float32Array(COLS);
+const jit = Float32Array.from({ length: COLS }, () => 0.72 + Math.random() * 0.45); // fixed comb so neighbours differ
+const NB = COLS / BLOCK, pk = new Float32Array(NB), pkV = new Float32Array(NB), pk2 = new Float32Array(NB);
+const hist = [];                         // recent frames, drawn as faint overlapping lines
+const markers = [];                      // tracked peaks
+let nextMarker = 1, peakDb = -Infinity, sigDb = -100;
+const yOf = v => FLOOR - v * (FLOOR - TOP);
+const xOf = c => L + (c + 0.5) * CW;
+const fmtT = s => { const m = Math.floor(s / 60), r = s - m * 60; return String(m).padStart(2, '0') + ':' + r.toFixed(2).padStart(5, '0'); };
+const dbOf = v => (v * RANGE - RANGE).toFixed(1);   // top of the range is shown as 0 dB
+
+// Streak field under the curve: a scrolling buffer fed with each column's slow average plus speckle.
+// shortcut: not a true time history (that showed horizontal beat bands the reference doesn't have); feed raw vals for a real waterfall.
+const WF_H = 260, wf = document.createElement('canvas'); wf.width = COLS; wf.height = WF_H;
+const wfx = wf.getContext('2d'), row = wfx.createImageData(COLS, 1);
+// Grain tile and half-res bloom buffer.
+const grain = document.createElement('canvas'); grain.width = grain.height = 256;
+{ const g = grain.getContext('2d'), d = g.createImageData(256, 256); for (let i = 0; i < d.data.length; i += 4) { const n = Math.random() * 255; d.data[i] = d.data[i + 1] = d.data[i + 2] = n; d.data[i + 3] = 255; } g.putImageData(d, 0, 0); }
+const bloom = document.createElement('canvas'), bx = bloom.getContext('2d', { willReadFrequently: true });
+const wide = document.createElement('canvas'), wx = wide.getContext('2d');
+const wider = document.createElement('canvas'), wwx = wider.getContext('2d');
+
+function sample() {
+  if (!analyser) { for (let c = 0; c < COLS; c++) vals[c] = 0.04 + Math.random() * 0.04; return; }
+  analyser.getByteFrequencyData(freq);
+  analyser.getFloatTimeDomainData(wave);
+  let sum = 0, mx = 0; for (const s of wave) { sum += s * s; mx = Math.max(mx, Math.abs(s)); }
+  sigDb = 10 * Math.log10(sum / wave.length + 1e-12);
+  peakDb = Math.max(peakDb, 20 * Math.log10(mx + 1e-12));
+  const nyq = ac.sampleRate / 2, n = freq.length, half = COLS / 2;
+  for (let c = 0; c < COLS; c++) {
+    // Mirrored log axis: lows at the centre, highs at both edges; right side slightly offset so it isn't a perfect mirror.
+    const d = Math.abs(c + 0.5 - half) / half;
+    const f = 100 * (15000 / 100) ** d * (c >= half ? 1.07 : 1);   // centre = 100 Hz, where bass and kick live
+    const b = Math.min(n - 2, f / nyq * n), i = b | 0, fr = b - i;
+    let v = (freq[i] * (1 - fr) + freq[i + 1] * fr) / 255;
+    v = v * (1 - 0.35 * d * d);                                // taper toward the edges into a mountain shape
+    v = v * jit[c] * (0.9 + Math.random() * 0.2) + 0.03 + Math.random() * 0.04;
+    vals[c] = Math.min(1.02, Math.max(v, vals[c] - 0.04));     // fast attack, slow release
+  }
+}
+
+function update(now) {
+  hist.push(Float32Array.from(vals)); if (hist.length > 18) hist.shift();
+  for (let c = 0; c < COLS; c++) maxHold[c] = Math.max(vals[c], maxHold[c] - 0.012);
+  for (let b = 0; b < NB; b++) {
+    let v = 0; for (let k = 0; k < BLOCK; k++) v = Math.max(v, vals[b * BLOCK + k]);
+    if (v >= pk[b]) { pk[b] = v; pkV[b] = 0; } else { pkV[b] += 0.0009; pk[b] -= pkV[b]; }  // gravity
+    pk2[b] = pkV[b] < 0.004 ? pk2[b] + 1 : 0;   // frames since this block was last pushed up
+  }
+  // waterfall row
+  // slow per-column average + speckle, so it scrolls as vertical streaks rather than horizontal beat bands
+  for (let c = 0; c < COLS; c++) {
+    avg[c] += (vals[c] - avg[c]) * 0.03;
+    const g = Math.min(255, 255 * avg[c] ** 1.2 * (0.6 + Math.random() * 0.6));
+    row.data.set([g, g, g, 255], c * 4);
+  }
+  wfx.drawImage(wf, 0, 1); wfx.putImageData(row, 0, 0);
+  // markers: every ~2s track a new high column, keep three
+  if (now > nextMarker && analyser) {
+    let best = -1, bv = 0;
+    for (let k = 0; k < 40; k++) {
+      const c = Math.random() * COLS | 0;
+      if (vals[c] > bv && markers.every(m => Math.abs(m.c - c) > 30)) { bv = vals[c]; best = c; }
+    }
+    if (best >= 0) { markers.push({ c: best, v: bv, t: clock() }); if (markers.length > 3) markers.shift(); }
+    nextMarker = now + 1.4 + Math.random() * 1.6;
+  }
+  for (const m of markers) m.v += (vals[m.c] - m.v) * 0.08;
+}
+const clock = () => ac ? ac.currentTime - startT : 0;
+
+function text(s, x, y, size, color, align = 'left') { ctx.font = `${size}px ${MONO}`; ctx.fillStyle = color; ctx.textAlign = align; ctx.fillText(s, x, y); }
+
+function draw() {
+  ctx.setTransform(cv.width / W, 0, 0, cv.height / H, 0, 0);
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+
+  // area under the curve: clip to it, then draw the waterfall and a soft fill
+  ctx.save(); ctx.beginPath(); ctx.moveTo(L, H);
+  for (let c = 0; c < COLS; c++) ctx.lineTo(xOf(c), yOf(vals[c]));
+  ctx.lineTo(R, H); ctx.closePath(); ctx.clip();
+  ctx.globalAlpha = 0.5; ctx.drawImage(wf, L, TOP, R - L, H - TOP); ctx.globalAlpha = 1;
+  const g = ctx.createLinearGradient(0, TOP, 0, H);   // bright near the curve, sinking to dim grey at the bottom
+  g.addColorStop(0, 'rgba(255,255,255,0.2)'); g.addColorStop(0.45, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,0.45)');
+  ctx.fillStyle = g; ctx.fillRect(L, TOP, R - L, H - TOP);
+  ctx.restore();
+
+  // fine vertical bars from the curve down (the hairline comb texture)
+  for (let c = 0; c < COLS; c++) {
+    const y = yOf(vals[c]);
+    ctx.fillStyle = `rgba(255,255,255,${0.06 + 0.4 * vals[c] * Math.random()})`;
+    ctx.fillRect(xOf(c) - 0.5, y, 1, H - y);
+  }
+
+  // recent frames as overlapping thin lines
+  ctx.lineWidth = 1;
+  hist.forEach((h, k) => {
+    ctx.strokeStyle = `rgba(255,255,255,${0.03 + 0.5 * (k / hist.length) ** 3})`;
+    ctx.beginPath(); for (let c = 0; c < COLS; c++) ctx.lineTo(xOf(c), yOf(h[c])); ctx.stroke();
+  });
+
+  // max-hold spikes
+  ctx.fillStyle = 'rgba(255,255,255,0.3)';
+  for (let c = 0; c < COLS; c++) if (maxHold[c] - vals[c] > 0.08) ctx.fillRect(xOf(c) - 0.5, yOf(maxHold[c]), 1, yOf(vals[c]) - yOf(maxHold[c]));
+
+  // falling peak blocks
+  const S = BLOCK * CW - 1.5;
+  for (let b = 0; b < NB; b++) {
+    const x = L + b * BLOCK * CW;
+    const y = yOf(pk[b]) - S;
+    ctx.fillStyle = '#fff'; ctx.fillRect(x, y, S, S);
+    if (pk2[b] > 0 && pk[b] > 0.35) { ctx.fillStyle = 'rgba(255,255,255,0.8)'; ctx.fillRect(x, y - S - 1, S, S); }  // fresh loud peaks stack two high
+  }
+
+  // frame: 0 dB line, dB axis, centre line
+  ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.setLineDash([2, 3]);
+  ctx.beginPath(); ctx.moveTo(L, TOP); ctx.lineTo(R, TOP); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(W / 2, 40); ctx.lineTo(W / 2, H); ctx.stroke();
+  ctx.setLineDash([]);
+  const pkTxt = (isFinite(peakDb) ? Math.min(0, peakDb) : 0).toFixed(1) + ' dB';
+  text('dB · CENTRE', L, TOP - 8, 11, '#bbb'); text('PK ' + pkTxt, R, TOP - 8, 11, '#bbb', 'right');
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.beginPath(); ctx.moveTo(L, TOP); ctx.lineTo(L, FLOOR); ctx.stroke();
+  for (const db of [-6, -12, -18, -24, -30, -36, -48]) {
+    const y = yOf(1 + db / RANGE);ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(L + 6, y); ctx.stroke();
+    text(String(db), L + 10, y + 4, 11, '#999');
+  }
+  let top = 0; for (let c = 1; c < COLS; c++) if (vals[c] > vals[top]) top = c;
+  ctx.fillStyle = '#ddd'; ctx.beginPath(); ctx.moveTo(xOf(top) - 5, TOP - 9); ctx.lineTo(xOf(top) + 5, TOP - 9); ctx.lineTo(xOf(top), TOP - 1); ctx.fill();
+  text('NOW ' + fmtT(clock()), W / 2, 18, 11, '#ccc', 'center');
+  text(sigDb.toFixed(1) + ' dB', W / 2, 32, 11, '#999', 'center');
+
+  // tracked markers
+  for (const m of markers) {
+    const x = xOf(m.c), y = yOf(m.v);
+    ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+    ctx.beginPath(); ctx.moveTo(x, 110); ctx.lineTo(x, H); ctx.moveTo(L, y); ctx.lineTo(R, y); ctx.stroke();
+    ctx.strokeStyle = '#eee'; ctx.strokeRect(x - 17, y - 17, 34, 34);
+    ctx.fillStyle = '#fff'; ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
+    const lx = Math.min(x - 17, R - 80);
+    text(fmtT(m.t), lx, y - 36, 12, '#eee'); text(dbOf(m.v) + ' dB', lx + 4, y - 22, 12, '#bbb');
+  }
+
+  // bloom: shrink the frame and add it back blurred by the upscale
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  bloom.width = cv.width / 8 | 0; bloom.height = cv.height / 8 | 0;
+  bx.drawImage(cv, 0, 0, bloom.width, bloom.height);
+  ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = 0.2;
+  ctx.drawImage(bloom, 0, 0, cv.width, cv.height);
+  // halation: keep only the highlights, add them back as a tight halo and a wide spread (white, to stay monochrome)
+  if (HALATION > 0) {
+    const img = bx.getImageData(0, 0, bloom.width, bloom.height), d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const h = Math.max(0, (d[i] + d[i + 1] + d[i + 2]) / 765 - 0.4) / 0.6;
+      d[i] = d[i + 1] = d[i + 2] = 255 * h;
+    }
+    bx.putImageData(img, 0, 0);
+    wide.width = Math.max(1, bloom.width / 4 | 0); wide.height = Math.max(1, bloom.height / 4 | 0);
+    wx.drawImage(bloom, 0, 0, wide.width, wide.height);
+    wider.width = Math.max(1, wide.width / 3 | 0); wider.height = Math.max(1, wide.height / 3 | 0);  // widest spread
+    wwx.drawImage(wide, 0, 0, wider.width, wider.height);
+    ctx.globalAlpha = Math.min(1, 0.25 * HALATION); ctx.drawImage(bloom, 0, 0, cv.width, cv.height);
+    ctx.globalAlpha = Math.min(1, 0.55 * HALATION); ctx.drawImage(wide, 0, 0, cv.width, cv.height);
+    ctx.globalAlpha = Math.min(1, 0.9 * HALATION); ctx.drawImage(wider, 0, 0, cv.width, cv.height);
+  }
+
+  // Wordmark and readout go on after the glow so only the spectrogram gets halation.
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  ctx.setTransform(cv.width / W, 0, 0, cv.height / H, 0, 0);
+  // embossed wordmark: light edge up-left, dark translucent face
+  ctx.font = `500 170px "Helvetica Neue", Helvetica, Arial, sans-serif`; ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(130,130,130,0.35)'; ctx.fillText(WORDMARK, 28, H - 40);
+  ctx.fillStyle = 'rgba(16,16,16,0.6)'; ctx.fillText(WORDMARK, 30, H - 38);
+  // readout, bottom right
+  const hx = W - 210, hy = H - 92, lvl = Math.max(0, Math.min(1, (sigDb + 60) / 60));
+  const rows = [['SIG', ''], ['T', fmtT(clock())], ['PK', pkTxt], ['MK', String(markers.length).padStart(2, '0') + ' TRACKED'], ['SRC', srcLabel]];
+  rows.forEach(([k, v], i) => { text(k, hx, hy + i * 16, 11, '#888'); text(v, hx + 44, hy + i * 16, 11, '#ccc'); });
+  for (let i = 0; i < 12; i++) { ctx.fillStyle = i / 12 < lvl ? '#ddd' : '#333'; ctx.fillRect(hx + 44 + i * 5, hy - 8, 4, 9); }
+  text(sigDb.toFixed(1) + ' dB', hx + 110, hy, 11, '#ccc');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  // grain
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 0.05;
+  ctx.fillStyle = ctx.createPattern(grain, 'repeat');
+  ctx.translate(Math.random() * 256, Math.random() * 256); ctx.fillRect(-256, -256, cv.width + 256, cv.height + 256);
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1;
+}
+
+function frame(ms) { sample(); update(ms / 1000); draw(); requestAnimationFrame(frame); }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

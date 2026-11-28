@@ -1,0 +1,138 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Halftone Smear</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hint { position: fixed; left: 12px; bottom: 10px; font: 12px ui-monospace, monospace; color: #fff8; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">P palette · H pattern · S save PNG</div>
+<script>
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl', { preserveDrawingBuffer: true }); // needed for PNG save
+
+const vert = `attribute vec2 p; void main(){ gl_Position = vec4(p,0,1); }`;
+
+const frag = `
+precision highp float;
+uniform vec2 res; uniform float t;
+uniform vec3 bgTop, bgMid, bgBot, edgeC, darkC;  // palette
+uniform int pattern;                             // 0 dots, 1 lines, 2 none
+
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise(vec2 p){
+  vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
+  return mix(mix(hash(i), hash(i+vec2(1,0)), f.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), f.x), f.y);
+}
+float fbm(vec2 p){ float v = 0.0, a = 0.5; for (int i = 0; i < 4; i++){ v += a*noise(p); p *= 2.0; a *= 0.5; } return v; }
+
+// Soft dark blob anchored on the left, its outline warped by slow noise. 1 = dark.
+float blob(vec2 p){
+  vec2 w = vec2(fbm(p*1.6 + vec2(0.0, t*0.06)), fbm(p*1.6 + vec2(5.2, -t*0.05)));
+  vec2 q = p + (w - 0.5) * 0.45;
+  float d = length((q - vec2(-0.15, 0.62)) * vec2(1.0, 1.1));
+  return 1.0 - smoothstep(0.45, 0.95, d);
+}
+
+// Directional motion blur: each row drags the blob right by a noise-driven length,
+// which grows the long horizontal tongues. k scales the length per colour channel.
+float streakLen(float y, float k){
+  float band = smoothstep(0.05, 0.3, y) * smoothstep(0.95, 0.55, y);  // tongues mostly mid-frame
+  float n = noise(vec2(y*9.0, t*0.12)) * 0.6 + noise(vec2(y*22.0, t*0.2 + 3.0)) * 0.4;
+  return (0.06 + pow(n, 3.0) * 1.25 * band) * k;
+}
+float smeared(vec2 p, float y, float k){
+  float s = 0.0;
+  for (int i = 0; i < 14; i++) {
+    float f = float(i) / 13.0;
+    float dy = (fract(float(i) * 0.618) - 0.5) * 0.035;   // spread samples vertically = soft tongue edges
+    s += blob(p - vec2(streakLen(y + dy, k) * f, dy));
+  }
+  return s / 14.0;
+}
+
+vec3 shade(float m, vec2 uv){
+  vec3 bg = uv.y < 0.45 ? mix(bgBot, bgMid, smoothstep(0.0, 0.45, uv.y))
+                        : mix(bgMid, bgTop, smoothstep(0.45, 1.0, uv.y));
+  vec3 dark = mix(darkC, edgeC * 0.45, fbm(uv*3.0 + t*0.03) * smoothstep(0.7, 0.0, uv.y)); // faint navy glow low down
+  return m < 0.5 ? mix(bg, edgeC, smoothstep(0.0, 0.5, m)) : mix(edgeC, dark, smoothstep(0.5, 0.85, m));
+}
+
+void main(){
+  vec2 uv = gl_FragCoord.xy / res;
+  vec2 p = vec2(uv.x * res.x / res.y, uv.y);
+
+  // Chromatic aberration: each channel gets its own smear length and a small vertical shift.
+  float ab = 0.01;
+  float mr = smeared(p + vec2(0.0,  ab), uv.y + ab, 1.12);
+  float mg = smeared(p,                  uv.y,      1.0);
+  float mb = smeared(p - vec2(0.0,  ab), uv.y - ab, 0.88);
+  vec3 col = vec3(shade(mr, uv).r, shade(mg, uv).g, shade(mb, uv).b);
+
+  // Halftone screen, 45 degrees, cell size relative to width so it looks the same at any resolution.
+  // Each dot pulls toward mid-grey: light dots in shadows, faint dark dots in highlights.
+  vec2 g = mat2(0.7071, -0.7071, 0.7071, 0.7071) * gl_FragCoord.xy / (res.x / 190.0);
+  float scr = 0.0;
+  if (pattern == 0) scr = smoothstep(0.34, 0.18, length(fract(g) - 0.5));
+  else if (pattern == 1) scr = smoothstep(0.28, 0.12, abs(fract(g.y) - 0.5));
+  col = mix(col, vec3(0.42, 0.4, 0.4), scr * 0.16);
+
+  col += (hash(gl_FragCoord.xy + fract(t)*100.0) - 0.5) * 0.05;   // grain
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+function compile(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, vert));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, frag));
+gl.linkProgram(prog); gl.useProgram(prog);
+
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW); // one full-screen triangle
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+const hex = h => [1,3,5].map(i => parseInt(h.slice(i, i+2), 16) / 255);
+// [bg top, bg middle, bg bottom, edge, dark]
+const palettes = [
+  ['#dcb3c9', '#e6e0ea', '#c9e2df', '#2e2b4a', '#111114'],  // the one in the post
+  ['#cfe3b8', '#eef0e2', '#b8ddd6', '#14504c', '#060a09'],  // moss
+  ['#f2c39a', '#f6eadb', '#efd0c0', '#7a2a18', '#0d0705'],  // ember
+  ['#b9d6ff', '#eaf2ff', '#d6e4f2', '#1d3f9a', '#03040a'],  // ice
+];
+const names = ['bgTop', 'bgMid', 'bgBot', 'edgeC', 'darkC'];
+let pi = 0, pattern = 0;
+const u = n => gl.getUniformLocation(prog, n);
+function setPalette() { palettes[pi].forEach((c, i) => gl.uniform3fv(u(names[i]), hex(c))); }
+setPalette();
+
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === 'p') { pi = (pi + 1) % palettes.length; setPalette(); }
+  if (k === 'h') pattern = (pattern + 1) % 3;
+  if (k === 's') { const a = document.createElement('a'); a.download = 'halftone.png'; a.href = canvas.toDataURL(); a.click(); }
+});
+
+function frame(ms) {
+  const dpr = 1;  // 42 blur taps/pixel: Retina 2x measured ~32ms/frame vs ~8ms at 1x, and the image is soft anyway
+  const w = innerWidth * dpr | 0, h = innerHeight * dpr | 0;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; gl.viewport(0, 0, w, h); }
+  gl.uniform2f(u('res'), w, h);
+  gl.uniform1f(u('t'), ms / 1000);
+  gl.uniform1i(u('pattern'), pattern);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
